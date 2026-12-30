@@ -71,10 +71,17 @@ def run():
 
     # -------- Extract -----------------------------------------
     info('Extract - Descargando reportes...')
-    descargados = Desincorporaciones_Scraper().scrape()
+    scraper = Desincorporaciones_Scraper()
+    descargados = scraper.scrape()
+    # Prefijos que Sonda confirmó sin registros (modal verificado). Solo
+    # servicios en SERVICIOS_PERMITEN_VACIO pueden caer aquí; cualquier otro
+    # faltante sigue rompiendo el pipeline en el raise final.
+    sin_eventos = scraper.sin_eventos
     esperados = [prefijo for _serv, prefijo in SERVICIOS]
-    faltantes_extract = [p for p in esperados if p not in descargados]
-    ok(f"Extract: {len(descargados)}/{len(esperados)} reportes")
+    faltantes_extract = [p for p in esperados
+                         if p not in descargados and p not in sin_eventos]
+    ok(f"Extract: {len(descargados)}/{len(esperados)} reportes"
+       + (f" (sin eventos: {', '.join(sorted(sin_eventos))})" if sin_eventos else ""))
 
     # ------- Load -------------------------------------------
     # Se sube lo que haya, aunque extract no haya completado todos los ciclos.
@@ -102,6 +109,8 @@ def run():
             ok(f"{prefijo:<8} subido. (ID: {subidos[prefijo]})")
         elif prefijo in descargados:
             err(f"{prefijo:<8} descargado pero NO subido.")
+        elif prefijo in sin_eventos:
+            info(f"{prefijo:<8} sin eventos — nada que subir.")
         else:
             err(f"{prefijo:<8} no descargado.")
     print("═"*55 + "\n")

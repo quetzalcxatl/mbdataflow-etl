@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -43,6 +44,29 @@ SERVICIO_TRIGGER_CSS = "#inputCategoria a.select2-choice"
 SERVICIO_MATCH_CSS = "#inputCategoria a.ui-select-match span.select2-chosen[ng-transclude]"
 SERVICIO_OPEN_CSS = "#inputCategoria.open"
 
+# --- Modal "sin eventos" (SweetAlert, vive DENTRO del iframe del reporte) ---
+# Tras 'Consultar', si el intervalo no tiene registros Sonda muestra:
+#   "Atención" / "No fueron encontrados registros en la búsqueda."
+# `.visible` solo está presente mientras el modal se muestra; al cerrarse,
+# el <div> se queda en el DOM pero oculto.
+SIN_EVENTOS_MODAL_CSS = "div.sweet-alert.showSweetAlert.visible"
+SIN_EVENTOS_TITLE_CSS = f"{SIN_EVENTOS_MODAL_CSS} h2.sweettext1"
+SIN_EVENTOS_MSG_CSS = f"{SIN_EVENTOS_MODAL_CSS} .sweet-alert-wrap p"
+SIN_EVENTOS_OK_CSS = f"{SIN_EVENTOS_MODAL_CSS} button.confirm.confirm-btn"
+SIN_EVENTOS_TITULO = "Atención"
+SIN_EVENTOS_TEXTO = "No fueron encontrados registros en la búsqueda"
+SIN_EVENTOS_TIMEOUT = 10  # s de espera al modal tras 'Consultar'
+
+# Servicios para los que "sin eventos" es un resultado válido (no error).
+# Desincorporacion NO está: un día sin desincorporaciones es sospechoso y
+# debe romper el pipeline de forma ruidosa.
+SERVICIOS_PERMITEN_VACIO = frozenset({SERVICIO_APOYO})
+
+
+class SinEventos(Exception):
+    """Señal, no error: Sonda confirmó (vía modal verificado) que la consulta
+    no tiene registros. Solo se lanza para servicios en SERVICIOS_PERMITEN_VACIO."""
+
 class Desincorporaciones_Scraper(Extractor):
     """Download from the Sonda_CanData source."""
 
@@ -53,6 +77,8 @@ class Desincorporaciones_Scraper(Extractor):
     def __init__(self, config_path: Path | None = None) -> None:
         self.download_dir = RAW_DESINC_PATH
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        # Prefijos cuya consulta se verificó sin registros (lo llena scrape()).
+        self.sin_eventos: set[str] = set()
 
     # Private sub-method
     # Instanciate Chrome Webdriver throught Selenium package
@@ -202,6 +228,45 @@ class Desincorporaciones_Scraper(Extractor):
         time.sleep(1)
         driver.save_screenshot(str(self.download_dir / f"{servicio}_consulted.png"))
 
+    def _detectar_sin_eventos(self, driver: webdriver.Chrome, servicio: str) -> bool:
+        """Espera hasta SIN_EVENTOS_TIMEOUT s el modal de 'sin registros' tras Consultar.
+
+        - No aparece            -> False (flujo normal de descarga).
+        - Aparece con el texto esperado -> evidencia (png + html), click en OK,
+          espera a que se cierre y retorna True.
+        - Aparece con OTRO texto -> lo cierra y lanza RuntimeError (ruidoso):
+          solo el mensaje verificado cuenta como "sin eventos".
+        """
+        try:
+            modal = WebDriverWait(driver, SIN_EVENTOS_TIMEOUT).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, SIN_EVENTOS_MODAL_CSS)))
+        except TimeoutException:
+            return False
+
+        titulo = driver.find_element(By.CSS_SELECTOR, SIN_EVENTOS_TITLE_CSS).text.strip()
+        mensaje = driver.find_element(By.CSS_SELECTOR, SIN_EVENTOS_MSG_CSS).text.strip()
+
+        driver.save_screenshot(str(self.download_dir / f"{servicio}_sin_eventos.png"))
+        with open(self.download_dir / f"{servicio}_sin_eventos_modal.html",
+                  "w", encoding="utf-8") as f:
+            f.write(modal.get_attribute("outerHTML") or "")
+
+        # Cerrar SIEMPRE el modal, para no dejar la sesión bloqueada al
+        # siguiente ciclo ni al logout, coincida o no el texto.
+        ok_btn = driver.find_element(By.CSS_SELECTOR, SIN_EVENTOS_OK_CSS)
+        driver.execute_script("arguments[0].click();", ok_btn)
+        WebDriverWait(driver, 10).until(
+            EC.invisibility_of_element_located((By.CSS_SELECTOR, SIN_EVENTOS_MODAL_CSS)))
+
+        if titulo != SIN_EVENTOS_TITULO or SIN_EVENTOS_TEXTO not in mensaje:
+            raise RuntimeError(
+                f"[{servicio}] Modal inesperado tras Consultar: "
+                f"título={titulo!r}, mensaje={mensaje!r}"
+            )
+
+        print(f"[{servicio}][SIN EVENTOS] {titulo}: {mensaje}")
+        return True
+
     def _validar_header(self, csv_path: Path, servicio: str,
                             prefijo: str) -> None:
             """Verifica que el CSV descargado corresponda al servicio consultado.
@@ -310,6 +375,13 @@ class Desincorporaciones_Scraper(Extractor):
         self._select_servicio(driver, servicio)
         self._set_date_hour_interval(driver, servicio, i_date, f_date, i_hour, f_hour)
         self._consultar(driver, servicio)
+        if self._detectar_sin_eventos(driver, servicio):
+            if servicio in SERVICIOS_PERMITEN_VACIO:
+                raise SinEventos(servicio)
+            raise RuntimeError(
+                f"[{prefijo}] Sonda no devolvió registros para '{servicio}' "
+                f"y este servicio no admite reporte vacío."
+            )
         return self._download_csv(driver, servicio, prefijo, name_date)
         
 
@@ -332,10 +404,11 @@ class Desincorporaciones_Scraper(Extractor):
         #driver.save_screenshot(str(self.download_dir / "logout3_logout_confirmed.png"))
 
 #---------------------------------Scrape_Method------------------------------------------
-    def scrape(self) -> Path:
+    def scrape(self) -> dict[str, Path]:
         """Descarga un CSV por cara servicio de SERVICIOS, en una sola sesión.
         Retorna {prefijo: Path} SOLO con los ciclos que se completaron.
-        
+        Los prefijos verificados sin registros quedan en self.sin_eventos.
+
         POLÍTICA DE FALLO - BEST-EFFORT POR CICLO: Un falllo en el ciclo N
         no interrumpe el ciclo N+1."""
         target_date = yesterday_cdmx()
@@ -343,7 +416,8 @@ class Desincorporaciones_Scraper(Extractor):
         date_str_ = target_date.strftime("%d%m%y") #sufijo del nombre del archivo
 
         descargados: dict[str, Path] = {}
-        fallos: list[tuple[str, Exception]] = {}
+        fallos: list[tuple[str, Exception]] = []
+        self.sin_eventos = set()
 
         driver = self._start_driver()
         try:
@@ -362,6 +436,9 @@ class Desincorporaciones_Scraper(Extractor):
                         name_date=date_str_,
                     )
                     time.sleep(10)
+                except SinEventos:
+                    # Resultado válido y verificado, no un fallo.
+                    self.sin_eventos.add(pref)
                 except Exception as exc:
                     print(f"[{pref}][ERROR] Ciclo falló: "
                           f"{type(exc).__name__}: {exc}") 
@@ -382,6 +459,8 @@ class Desincorporaciones_Scraper(Extractor):
         print(f"\n[RESUMEN EXTRACT] {len(descargados)}/{len(SERVICIOS)} "
               f"reportes descargados")
 
+        for prefijo in sorted(self.sin_eventos):
+            print(f"    ⚪  {prefijo}  —  sin eventos (nada que descargar)")
         for prefijo, exc in fallos:
             print(f"    ❌  {prefijo}  —  {type(exc).__name__}: {exc}")
 
